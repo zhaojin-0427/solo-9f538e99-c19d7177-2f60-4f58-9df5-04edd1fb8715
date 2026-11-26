@@ -139,90 +139,120 @@ def create_session(rid: str):
 )
 def step_session(sid: str, req: StepRequest):
     try:
-        sess = store.get_session(sid)
+        lock_cm = store.session_lock(sid)
     except KeyError:
         raise HTTPException(status_code=404, detail="试走会话不存在")
-    if sess["finished"]:
-        raise HTTPException(status_code=409, detail="本场试走已结束，请新建会话")
 
-    plan = sess["plan"]
-    payload = sess["payload"]
-    fork_beat = plan["fork_beat"]
-    next_beat = sess["beat"] + 1
+    # 整个“检查-推进-落历史”在会话级锁内完成：同一会话的并发进拍串行化，
+    # 失败的请求在任何状态变更之前返回，不改动会话。
+    with lock_cm as sess:
+        if sess["finished"]:
+            raise HTTPException(status_code=409, detail="本场试走已结束，请新建会话")
 
-    # 分岔首拍：必须给口令
-    if next_beat == fork_beat:
-        if req.command is None:
+        plan = sess["plan"]
+        payload = sess["payload"]
+        fork_beat = plan["fork_beat"]
+        next_beat = sess["beat"] + 1
+
+        # 分岔首拍：必须给口令，且只接受第一个口令
+        if req.command is not None and sess["command"] is not None:
+            # 并发口令竞争（或重复发口令）：本场已接受过口令，
+            # 再来口令一律拒绝且不改动会话
             raise HTTPException(
                 status_code=409,
                 detail={
-                    "error": "command_required",
-                    "message": f"第 {fork_beat} 拍是分岔首拍，请给出 repeat（再奏一遍）或 coda（接尾声）口令",
+                    "error": "command_conflict",
+                    "message": (
+                        f"分岔首拍已接受 {sess['command']} 口令并推进，"
+                        "本场试走不能再接受另一个口令"
+                    ),
                     "fork_beat": fork_beat,
+                    "accepted_command": sess["command"],
                 },
             )
-        sess["command"] = req.command
-    elif req.command is not None:
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "unexpected_command", "message": "只有分岔首拍才能给口令"},
-        )
-
-    # 确定本拍动作与读谱要求
-    action, section, required, is_fork = _resolve_beat(sess, next_beat)
-
-    state = sess["state"]
-    during = _state_after_start(state, action, sess["durations"])
-    if not requirement_satisfied(during, required):
-        # 正常不会发生：方案是离线求出来的；到此说明实现有 bug
-        raise HTTPException(status_code=500, detail="内部错误：方案动作无法满足本拍要求")
-    new_state, view = step(state, action, sess["durations"])
-
-    note = None
-    if is_fork:
-        note = (
-            f"分岔首拍，口令为 {sess['command']}；"
-            + (
-                "该屏换页跨越分岔点，按规则照常换完、不可中断"
-                if view["turning"]
-                else "无正在进行的换页"
+        if next_beat == fork_beat:
+            if req.command is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "command_required",
+                        "message": f"第 {fork_beat} 拍是分岔首拍，请给出 repeat（再奏一遍）或 coda（接尾声）口令",
+                        "fork_beat": fork_beat,
+                    },
+                )
+            chosen_command = req.command
+        elif req.command is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "unexpected_command", "message": "只有分岔首拍才能给口令"},
             )
+        else:
+            chosen_command = None
+
+        # 确定本拍动作与读谱要求
+        action, section, required, is_fork = _resolve_beat(
+            sess, next_beat, chosen_command
         )
-    elif view["action"]:
-        note = f"{view['action']['screen']} 屏开始从第 {view['action']['from']} 页换至第 {view['action']['to']} 页"
 
-    result = StepResult(
-        rehearsal_id=sess["rehearsal_id"],
-        session_id=sid,
-        beat=next_beat,
-        section=section,
-        required_pages=required,
-        visible_pages=view["visible_pages"],
-        turning=view["turning"],
-        screen_a=screen_snapshot(during, "A"),
-        screen_b=screen_snapshot(during, "B"),
-        action=(
-            {"beat": next_beat, **view["action"]} if view["action"] else None
-        ),
-        requirement_satisfied=True,
-        is_fork_beat=is_fork,
-        awaiting_command=False,
-        finished=False,
-        note=note,
-    )
+        state = sess["state"]
+        during = _state_after_start(state, action, sess["durations"])
+        if not requirement_satisfied(during, required):
+            # 正常不会发生：方案是离线求出来的；到此说明实现有 bug。
+            # 在任何写入之前抛出，会话保持上一拍完成后的状态不变。
+            raise HTTPException(status_code=500, detail="内部错误：方案动作无法满足本拍要求")
+        new_state, view = step(state, action, sess["durations"])
 
-    sess["state"] = new_state
-    sess["beat"] = next_beat
-    sess["history"].append(result.model_dump())
+        note = None
+        if is_fork:
+            note = (
+                f"分岔首拍，口令为 {chosen_command}；"
+                + (
+                    "该屏换页跨越分岔点，按规则照常换完、不可中断"
+                    if view["turning"]
+                    else "无正在进行的换页"
+                )
+            )
+        elif view["action"]:
+            note = f"{view['action']['screen']} 屏开始从第 {view['action']['from']} 页换至第 {view['action']['to']} 页"
 
-    # 路线末拍走完即结束（仅分岔之后才可能结束）
-    if sess["command"] is not None:
-        route_payload = _find_route(payload, sess["command"])
-        if next_beat >= fork_beat + len(route_payload.requirements):
-            sess["finished"] = True
-            result.finished = True
-            result.note = (result.note + "；" if note else "") + "本场试走结束"
-    return result
+        # 先判定是否走到路线末拍：结束标记必须与状态/历史同一次提交
+        effective_command = chosen_command or sess["command"]
+        will_finish = False
+        if effective_command is not None:
+            route_payload = _find_route(payload, effective_command)
+            will_finish = next_beat >= fork_beat + len(route_payload.requirements)
+        if will_finish:
+            note = (note + "；" if note else "") + "本场试走结束"
+
+        result = StepResult(
+            rehearsal_id=sess["rehearsal_id"],
+            session_id=sid,
+            beat=next_beat,
+            section=section,
+            required_pages=required,
+            visible_pages=view["visible_pages"],
+            turning=view["turning"],
+            screen_a=screen_snapshot(during, "A"),
+            screen_b=screen_snapshot(during, "B"),
+            action=(
+                {"beat": next_beat, **view["action"]} if view["action"] else None
+            ),
+            requirement_satisfied=True,
+            is_fork_beat=is_fork,
+            awaiting_command=False,
+            finished=will_finish,
+            note=note,
+        )
+
+        # 全部检查通过后才一次性提交：口令、状态、拍号、结束标记、历史
+        # 在同一把会话锁内落库，查询只会看到完整的提交结果
+        if chosen_command is not None:
+            sess["command"] = chosen_command
+        sess["state"] = new_state
+        sess["beat"] = next_beat
+        sess["finished"] = will_finish
+        sess["history"].append(result.model_dump())
+        return result
 
 
 def _find_route(payload: RehearsalCreate, name: Command):
@@ -232,8 +262,12 @@ def _find_route(payload: RehearsalCreate, name: Command):
     raise HTTPException(status_code=500, detail=f"内部错误：缺少路线 {name}")
 
 
-def _resolve_beat(sess: dict, beat: int):
-    """返回 (动作, 段名, 本拍要求页, 是否分岔首拍)。"""
+def _resolve_beat(sess: dict, beat: int, command: Command | None):
+    """返回 (动作, 段名, 本拍要求页, 是否分岔首拍)。
+
+    command 为本拍新提交的口令（仅分岔首拍非空）；分岔之后沿用会话里
+    已提交的 sess["command"]。
+    """
     plan = sess["plan"]
     payload = sess["payload"]
     fork_beat = plan["fork_beat"]
@@ -244,11 +278,11 @@ def _resolve_beat(sess: dict, beat: int):
         return action, "shared", required, False
 
     if beat == fork_beat:
-        cmd = sess["command"]
+        cmd = command  # 分岔首拍：用本拍刚通过校验、尚未落库的口令
         route = {r["name"]: r for r in plan["routes"]}[cmd]
         return route["_full_actions"][0], cmd, payload.shared[-1].pages, True
 
-    # 分岔之后
+    # 分岔之后：口令已在分岔首拍提交
     cmd = sess["command"]
     route = {r["name"]: r for r in plan["routes"]}[cmd]
     route_payload = _find_route(payload, cmd)
@@ -261,18 +295,22 @@ def _resolve_beat(sess: dict, beat: int):
 @app.get("/sessions/{sid}", summary="查看试走会话状态与历史")
 def get_session(sid: str):
     try:
-        sess = store.get_session(sid)
+        lock_cm = store.session_lock(sid)
     except KeyError:
         raise HTTPException(status_code=404, detail="试走会话不存在")
-    return {
-        "session_id": sid,
-        "rehearsal_id": sess["rehearsal_id"],
-        "next_beat": sess["beat"] + 1,
-        "fork_beat": sess["plan"]["fork_beat"],
-        "command": sess["command"],
-        "finished": sess["finished"],
-        "history": sess["history"],
-    }
+    # 与进拍共用同一把会话锁：进拍结果尚未完整提交时，查询只会返回
+    # 上一拍完成后的一致快照（不会读到半更新状态）。
+    with lock_cm as sess:
+        return {
+            "session_id": sid,
+            "rehearsal_id": sess["rehearsal_id"],
+            # 未走过任何一拍时 beat=0，next_beat=1，即开场状态
+            "next_beat": sess["beat"] + 1,
+            "fork_beat": sess["plan"]["fork_beat"],
+            "command": sess["command"],
+            "finished": sess["finished"],
+            "history": list(sess["history"]),
+        }
 
 
 @app.get("/health", summary="健康检查")

@@ -31,10 +31,25 @@ docker compose up --build
 
 ```bash
 python3 -m venv --without-pip .venv   # 精简系统可先 bootstrap pip
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/uvicorn app.main:app --reload --port 8000
-.venv/bin/python -m pytest tests/     # 12 个测试
+.venv/bin/python -m pytest tests/     # 23 个测试
 ```
+
+## 并发语义（逐拍试走）
+
+两个终端可以同时操作同一会话，后端按会话加锁串行化进拍：
+
+- 分岔首拍只接受**第一个**口令并推进一拍；同时到达的另一个口令请求返回
+  `409 command_conflict`（带 `accepted_command`），不改动会话、不写历史。
+- 分岔首拍不给口令返回 `409 command_required`；分岔之后再给口令返回
+  `409 command_conflict`；分岔之前给口令返回 `409 unexpected_command`。
+- 进拍的“检查—推进—落历史”在同一会话锁内一次提交；进行中的请求尚未提交时，
+  `GET /sessions/{sid}` 只返回上一拍完成后的一致快照（口令、下一拍、结束状态、
+  历史四者自洽），读不到半更新状态。
+- 锁按会话隔离：一个会话等待进拍时，其他会话的试走完全不受阻塞。
+- 走完末拍后，单拍响应、会话查询、末拍历史三处的 `finished` 均为 `true`；
+  此后再进拍返回 `409`。未走过任何一拍时查询返回开场状态（`next_beat=1`、空历史）。
 
 ## API
 
@@ -78,8 +93,8 @@ app/
   engine.py    拍状态机、共用段 BFS、后段 DFS、无解诊断
   planner.py   顶层规划（组合共用段与两条路线）
   models.py    请求/响应模型与输入校验
-  store.py     进程内存储（试排、试走会话）
-  main.py      FastAPI 路由
-tests/         12 个端到端与引擎测试（含“口令来时仍在换页”场景）
+  store.py     进程内存储（试排、试走会话）与会话级并发锁
+  main.py      FastAPI 路由（进拍/查询在会话锁内串行）
+tests/           23 个端到端、引擎与真实服务并发测试
 examples/      可行 / 无解请求样例
 ```
